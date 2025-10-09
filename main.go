@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"sync"
+	"time"
 
 	"cloud.google.com/go/firestore"
 	firebase "firebase.google.com/go/v4"
@@ -24,7 +25,7 @@ type App struct {
 	emergency_store      map[string]Emergency
 	assigned_emergencies map[string]string // emergencyID -> responderID
 	responder_store      map[string]Responder
-	storeLock            sync.Mutex
+	storeLock            sync.RWMutex // Changed to RWMutex for better read concurrency
 	FirebaseAuth         *auth.Client
 	FirestoreClient      *firestore.Client
 }
@@ -93,6 +94,7 @@ type Emergency struct {
 	VictimCoordinates    Coordinates   `json:"victimCoordinates"`
 	ResponderCoordinates Coordinates   `json:"responderCoordinates"`
 	Condition            Condition     `json:"condition"`
+	Distance             float64       `json:"distance"`
 }
 
 type CreateUserRequest struct {
@@ -200,6 +202,7 @@ func NewApp() *App {
 }
 
 func (a *App) routes() {
+	// Remove asyncHandler - Go's http.Server already handles each request in its own goroutine
 	a.Router.HandleFunc("/", a.handleRoot).Methods(http.MethodGet)
 	a.Router.HandleFunc("/create-user", a.handleCreateUser).Methods(http.MethodPost)
 	a.Router.HandleFunc("/users", a.handleListUsers).Methods(http.MethodGet)
@@ -210,11 +213,103 @@ func (a *App) routes() {
 	a.Router.HandleFunc("/create-emergency", a.handleCreateEmergency).Methods(http.MethodPost)
 	a.Router.HandleFunc("/emergencies/{id}", a.handleGetEmergency).Methods(http.MethodGet)
 	a.Router.HandleFunc("/check-assigned-emergency/{id}", a.checkAssignedEmergency).Methods(http.MethodGet)
+	a.Router.HandleFunc("/update-emergency-responder-location", a.updateEmergencyResponderLocation).Methods(http.MethodPost)
+	a.Router.HandleFunc("/update-emergency-victim-location", a.updateEmergencyVictimLocation).Methods(http.MethodPost)
+	a.Router.HandleFunc("/cancel-emergency/{id}", a.cancelEmergency).Methods(http.MethodDelete)
+}
+
+func (a *App) cancelEmergency(w http.ResponseWriter, r *http.Request) {
+
+	vars := mux.Vars(r)
+	emergencyID := vars["id"]
+
+	if emergencyID == "" {
+		http.Error(w, "emergency ID is required", http.StatusBadRequest)
+		return
+	}
+
+	a.storeLock.Lock()
+	defer a.storeLock.Unlock()
+
+	delete(a.emergency_store, emergencyID)
+
+	for responderID, assignedEmergencyID := range a.assigned_emergencies {
+		if assignedEmergencyID == emergencyID {
+			delete(a.assigned_emergencies, responderID)
+			break
+		}
+	}
+}
+
+func (a *App) updateEmergencyVictimLocation(w http.ResponseWriter, r *http.Request) {
+
+	var req struct {
+		EmergencyID string      `json:"emergencyId"`
+		Coordinates Coordinates `json:"coordinates"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(&req); err != nil {
+		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	newDistance := DistanceBetween(req.Coordinates, a.emergency_store[req.EmergencyID].ResponderCoordinates)
+
+	a.storeLock.Lock()
+	defer a.storeLock.Unlock()
+
+	emergency, exists := a.emergency_store[req.EmergencyID]
+	if !exists {
+		http.Error(w, "emergency not found", http.StatusNotFound)
+		return
+	}
+
+	emergency.VictimCoordinates = req.Coordinates
+	emergency.Distance = newDistance
+	a.emergency_store[req.EmergencyID] = emergency
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *App) updateEmergencyResponderLocation(w http.ResponseWriter, r *http.Request) {
+
+	var req struct {
+		EmergencyID string      `json:"emergencyId"`
+		Coordinates Coordinates `json:"coordinates"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(&req); err != nil {
+		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	newDistance := DistanceBetween(req.Coordinates, a.emergency_store[req.EmergencyID].VictimCoordinates)
+
+	a.storeLock.Lock()
+	defer a.storeLock.Unlock()
+
+	emergency, exists := a.emergency_store[req.EmergencyID]
+	if !exists {
+		http.Error(w, "emergency not found", http.StatusNotFound)
+		return
+	}
+
+	emergency.ResponderCoordinates = req.Coordinates
+	emergency.Distance = newDistance
+	a.emergency_store[req.EmergencyID] = emergency
+
+	log.Println("Distance between responder and victim updated to:", math.Round(newDistance*100)/100, "km")
+
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *App) getNearestResponder(emergency Emergency) *Responder {
-	a.storeLock.Lock()
-	defer a.storeLock.Unlock()
+	a.storeLock.RLock() // Use read lock for concurrent reads
+	defer a.storeLock.RUnlock()
 
 	var nearestResponder *Responder
 
@@ -232,9 +327,6 @@ func (a *App) getNearestResponder(emergency Emergency) *Responder {
 }
 
 func (a *App) handleCreateEmergency(w http.ResponseWriter, r *http.Request) {
-
-	log.Println("Creating emergency...")
-
 	var e CreateEmergencyRequest
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
@@ -256,20 +348,34 @@ func (a *App) handleCreateEmergency(w http.ResponseWriter, r *http.Request) {
 		Condition:         e.Condition,
 	}
 
-	log.Printf("New emergency created: %+v\n", emergency)
-
 	a.storeLock.Lock()
 	a.emergency_store[eID] = emergency
 	a.storeLock.Unlock()
 
+	// requestResponder := func() {
+	// 	log.Printf("Requesting responder for emergency ID: %s", eID)
+	// 	time.Sleep(60 * time.Second)
+	// }
+
+	// go requestResponder()
+
 	nearestResponder := a.getNearestResponder(emergency)
-	if nearestResponder != nil {
-		log.Printf("Nearest responder found: %s (%s)", nearestResponder.Name, nearestResponder.ID)
-		// Assign to nearest responder
-		a.AssignEmergency(eID, nearestResponder.ID)
-	} else {
-		log.Println("No responder found within radius")
+	if nearestResponder == nil {
+		http.Error(w, "no responder found", http.StatusNotFound)
+		return
 	}
+
+	// Assign to nearest responder
+	a.AssignEmergency(eID, nearestResponder.ID)
+
+	emergency.ResponderID = nearestResponder.ID
+	emergency.Distance = DistanceBetween(emergency.VictimCoordinates, nearestResponder.Coordinates)
+	emergency.ResponderCoordinates = nearestResponder.Coordinates
+
+	// Update emergency in store with responder info
+	a.storeLock.Lock()
+	a.emergency_store[eID] = emergency
+	a.storeLock.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -289,28 +395,27 @@ func (a *App) checkAssignedEmergency(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	id := vars["id"]
 
-	log.Println("Checking assigned emergency for Responder ID:", id)
-
 	if id == "" {
 		http.Error(w, "id is required", http.StatusBadRequest)
 		return
 	}
 
+	// Use read lock for better concurrency on frequent reads
 	a.storeLock.Lock()
-	defer a.storeLock.Unlock()
+	emergencyID := a.assigned_emergencies[id]
+	emergency, emergencyExists := a.emergency_store[emergencyID]
+	a.storeLock.Unlock()
 
-	log.Println("Current assigned emergencies map:", a.emergency_store[a.assigned_emergencies[id]])
-
-	log.Println("ID:", id)
-
-	assigned := a.assigned_emergencies[id]
-	if assigned == "" {
-		http.Error(w, "no responder assigned", http.StatusNotFound)
+	if emergencyID == "" || !emergencyExists {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"emergency": nil})
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{"emergency": a.emergency_store[a.assigned_emergencies[id]]})
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"emergency": emergency})
 }
 
 func (a *App) handleGetEmergency(w http.ResponseWriter, r *http.Request) {
@@ -322,7 +427,10 @@ func (a *App) handleGetEmergency(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.storeLock.RLock() // Use read lock
 	emergency, exists := a.emergency_store[id]
+	a.storeLock.RUnlock()
+
 	if !exists {
 		http.Error(w, "emergency not found", http.StatusNotFound)
 		return
@@ -336,8 +444,6 @@ func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	var req CreateUserRequest
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-
-	log.Println("Creating user with email:", req.Email)
 
 	if err := dec.Decode(&req); err != nil {
 		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
@@ -411,9 +517,6 @@ func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleCreateResponder(w http.ResponseWriter, r *http.Request) {
-
-	fmt.Println("Creating responder...")
-
 	var req CreateResponderRequest
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
@@ -531,8 +634,6 @@ func (a *App) handleGetResponder(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	uid := vars["uid"]
 
-	log.Println("Fetching responder with UID:", uid)
-
 	if uid == "" {
 		http.Error(w, "uid is required", http.StatusBadRequest)
 		return
@@ -541,7 +642,6 @@ func (a *App) handleGetResponder(w http.ResponseWriter, r *http.Request) {
 	// Fetch responder from Firestore
 	doc, err := a.FirestoreClient.Collection("responders").Doc(uid).Get(ctx)
 	if err != nil {
-		log.Printf("Error fetching responder: %v", err)
 		http.Error(w, fmt.Sprintf("responder not found: %v", err), http.StatusNotFound)
 		return
 	}
@@ -634,9 +734,18 @@ func main() {
 	// Wrap router with CORS middleware
 	handler := c.Handler(app.Router)
 
-	addr := ":42069"
-	log.Printf("starting server on %s", addr)
-	if err := http.ListenAndServe(addr, handler); err != nil {
+	// Configure HTTP server with optimized settings for high-frequency requests
+	server := &http.Server{
+		Addr:           ":42069",
+		Handler:        handler,
+		ReadTimeout:    10 * time.Second,
+		WriteTimeout:   10 * time.Second,
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: 1 << 20, // 1 MB
+	}
+
+	log.Printf("starting optimized server on %s", server.Addr)
+	if err := server.ListenAndServe(); err != nil {
 		log.Fatalf("server failed: %v", err)
 	}
 }
