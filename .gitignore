@@ -1,1 +1,7 @@
 server.exe
+
+go.sum
+
+# Firebase credentials
+serviceAccountKey.json
+*.json

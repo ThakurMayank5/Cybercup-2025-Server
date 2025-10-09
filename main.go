@@ -1,28 +1,52 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"sync"
 
+	"cloud.google.com/go/firestore"
+	firebase "firebase.google.com/go/v4"
+	"firebase.google.com/go/v4/auth"
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
+	"github.com/rs/cors"
+	"google.golang.org/api/iterator"
+	"google.golang.org/api/option"
 )
 
 type App struct {
-	Router          *mux.Router
-	user_store      map[string]User
-	volunteer_store map[string]Volunteer
-	victim_store    map[string]Victim
-	emergency_store map[string]Emergency
-	storeLock       sync.Mutex
+	Router               *mux.Router
+	emergency_store      map[string]Emergency
+	assigned_emergencies map[string]string // emergencyID -> responderID
+	responder_store      map[string]Responder
+	storeLock            sync.Mutex
+	FirebaseAuth         *auth.Client
+	FirestoreClient      *firestore.Client
 }
 
-type Volunteer struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Email string `json:"email"`
+type ResponderType string
+
+const (
+	Doctor      ResponderType = "Doctor"
+	Firefighter ResponderType = "Firefighter"
+	Police      ResponderType = "Police"
+	NGO         ResponderType = "NGO"
+	Volunteer   ResponderType = "Volunteer"
+)
+
+type Responder struct {
+	ID          string        `json:"id"`
+	Name        string        `json:"name"`
+	Type        ResponderType `json:"type"`
+	Email       string        `json:"email"`
+	Phone       string        `json:"phone"`
+	Radius      float64       `json:"radius"`
+	Coordinates Coordinates   `json:"coordinates"`
 }
 
 type Coordinates struct {
@@ -30,50 +54,188 @@ type Coordinates struct {
 	Longitude float64 `json:"longitude"`
 }
 
-type Victim struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Email string `json:"email"`
-}
+type EmergencyType string
+
+const (
+	FireEmergency        EmergencyType = "Fire"
+	MedicalEmergency     EmergencyType = "Medical"
+	PoliceEmergency      EmergencyType = "Police"
+	WomenSafetyEmergency EmergencyType = "WomenSafety"
+	NaturalDisaster      EmergencyType = "NaturalDisaster"
+	Accident             EmergencyType = "Accident"
+)
 
 type User struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Email   string `json:"email"`
-	Contact string `json:"contact"`
+	ID                    string `json:"id"`
+	Name                  string `json:"name"`
+	Email                 string `json:"email"`
+	Contact               string `json:"contact"`
+	Address               string `json:"address"`
+	DOB                   string `json:"dob"`
+	PriorHealthConditions string `json:"priorHealthConditions"`
 }
 
+type Condition string
+
+const (
+	CriticalCondition       Condition = "Critical"
+	HighlyCriticalCondition Condition = "HighlyCritical"
+	FatalCondition          Condition = "Fatal"
+)
+
 type Emergency struct {
-	ID          string      `json:"id"`
-	VictimID    string      `json:"victimId"`
-	Description string      `json:"description"`
-	Coordinates Coordinates `json:"coordinates"`
+	ID                   string        `json:"id"`
+	VictimID             string        `json:"victimId"`
+	ResponderID          string        `json:"responderId"`
+	Description          string        `json:"description"`
+	Type                 EmergencyType `json:"type"`
+	Status               string        `json:"status"`
+	VictimCoordinates    Coordinates   `json:"victimCoordinates"`
+	ResponderCoordinates Coordinates   `json:"responderCoordinates"`
+	Condition            Condition     `json:"condition"`
+}
+
+type CreateUserRequest struct {
+	Name                  string `json:"name"`
+	Email                 string `json:"email"`
+	Contact               string `json:"contact"`
+	Address               string `json:"address"`
+	DOB                   string `json:"dob"`
+	PriorHealthConditions string `json:"priorHealthConditions"`
+	Password              string `json:"password"`
+	Role                  string `json:"role"` // e.g., "user", "responder", "admin"
+}
+
+type CreateUserResponse struct {
+	User  User   `json:"user"`
+	Token string `json:"token"`
+}
+
+type CreateResponderRequest struct {
+	Name        string        `json:"name"`
+	Email       string        `json:"email"`
+	Phone       string        `json:"phone"`
+	Type        ResponderType `json:"type"`
+	Radius      float64       `json:"radius"`
+	Coordinates Coordinates   `json:"coordinates"`
+	Password    string        `json:"password"`
+}
+
+type CreateResponderResponse struct {
+	Responder Responder `json:"responder"`
+	Token     string    `json:"token"`
+}
+
+type CreateEmergencyRequest struct {
+	VictimID      string        `json:"victimId"`
+	Description   string        `json:"description"`
+	Location      Coordinates   `json:"location"`
+	Condition     Condition     `json:"condition"`
+	EmergencyType EmergencyType `json:"emergencyType"`
 }
 
 func NewApp() *App {
-	a := &App{
-		Router:          mux.NewRouter(),
-		user_store:      make(map[string]User),
-		volunteer_store: make(map[string]Volunteer),
-		victim_store:    make(map[string]Victim),
-		emergency_store: make(map[string]Emergency),
+	// Initialize Firebase
+	ctx := context.Background()
+
+	// Option 1: Use service account JSON file
+	// opt := option.WithCredentialsFile("path/to/serviceAccountKey.json")
+
+	// Option 2: Use default credentials (GOOGLE_APPLICATION_CREDENTIALS env variable)
+	opt := option.WithCredentialsFile("serviceAccountKey.json")
+
+	app, err := firebase.NewApp(ctx, nil, opt)
+	if err != nil {
+		log.Fatalf("error initializing firebase app: %v\n", err)
 	}
+
+	authClient, err := app.Auth(ctx)
+	if err != nil {
+		log.Fatalf("error getting Auth client: %v\n", err)
+	}
+
+	firestoreClient, err := app.Firestore(ctx)
+	if err != nil {
+		log.Fatalf("error getting Firestore client: %v\n", err)
+	}
+
+	a := &App{
+		Router:               mux.NewRouter(),
+		emergency_store:      make(map[string]Emergency),
+		assigned_emergencies: make(map[string]string),
+		responder_store:      make(map[string]Responder),
+		FirebaseAuth:         authClient,
+		FirestoreClient:      firestoreClient,
+	}
+
+	// Load responders from Firestore into memory
+	log.Println("Loading responders from Firestore...")
+	iter := firestoreClient.Collection("responders").Documents(ctx)
+	responderCount := 0
+
+	for {
+		doc, err := iter.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			log.Printf("Error loading responders: %v", err)
+			break
+		}
+
+		var responder Responder
+		if err := doc.DataTo(&responder); err != nil {
+			log.Printf("Error converting document to responder: %v", err)
+			continue
+		}
+
+		a.responder_store[responder.ID] = responder
+		responderCount++
+	}
+
+	log.Printf("Loaded %d responders from Firestore", responderCount)
+
 	a.routes()
 	return a
 }
 
 func (a *App) routes() {
 	a.Router.HandleFunc("/", a.handleRoot).Methods(http.MethodGet)
-	a.Router.HandleFunc("/add-user", a.handleAddUser).Methods(http.MethodPost)
+	a.Router.HandleFunc("/create-user", a.handleCreateUser).Methods(http.MethodPost)
 	a.Router.HandleFunc("/users", a.handleListUsers).Methods(http.MethodGet)
-	a.Router.HandleFunc("/add-volunteer", a.handleAddVolunteer).Methods(http.MethodPost)
-	a.Router.HandleFunc("/add-victim", a.handleAddVictim).Methods(http.MethodPost)
-	a.Router.HandleFunc("/add-emergency", a.handleAddEmergency).Methods(http.MethodPost)
+	a.Router.HandleFunc("/users/{uid}", a.handleGetUser).Methods(http.MethodGet)
+	a.Router.HandleFunc("/create-responder", a.handleCreateResponder).Methods(http.MethodPost)
+	a.Router.HandleFunc("/responders", a.handleListResponders).Methods(http.MethodGet)
+	a.Router.HandleFunc("/responders/{uid}", a.handleGetResponder).Methods(http.MethodGet)
+	a.Router.HandleFunc("/create-emergency", a.handleCreateEmergency).Methods(http.MethodPost)
+	a.Router.HandleFunc("/emergencies/{id}", a.handleGetEmergency).Methods(http.MethodGet)
+	a.Router.HandleFunc("/check-assigned-emergency/{id}", a.checkAssignedEmergency).Methods(http.MethodGet)
 }
 
-func (a *App) handleAddEmergency(w http.ResponseWriter, r *http.Request) {
+func (a *App) getNearestResponder(emergency Emergency) *Responder {
+	a.storeLock.Lock()
+	defer a.storeLock.Unlock()
 
-	var e Emergency
+	var nearestResponder *Responder
+
+	for _, responder := range a.responder_store {
+		distance := DistanceBetween(emergency.VictimCoordinates, responder.Coordinates)
+		if distance <= responder.Radius {
+			if nearestResponder == nil || distance < DistanceBetween(emergency.VictimCoordinates, nearestResponder.Coordinates) {
+				nearestResponder = &responder
+			}
+		}
+
+	}
+	return nearestResponder
+
+}
+
+func (a *App) handleCreateEmergency(w http.ResponseWriter, r *http.Request) {
+
+	log.Println("Creating emergency...")
+
+	var e CreateEmergencyRequest
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 
@@ -82,81 +244,418 @@ func (a *App) handleAddEmergency(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.emergency_store[e.ID] = e
+	eID := uuid.New().String()
 
-}
-
-func (a *App) handleAddVolunteer(w http.ResponseWriter, r *http.Request) {
-
-	var v Volunteer
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-
-	if err := dec.Decode(&v); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
-		return
+	emergency := Emergency{
+		ID:                eID,
+		VictimID:          e.VictimID,
+		Description:       e.Description,
+		Type:              e.EmergencyType,
+		Status:            "Pending",
+		VictimCoordinates: e.Location,
+		Condition:         e.Condition,
 	}
 
-	a.volunteer_store[v.ID] = v
-
-}
-
-func (a *App) handleAddVictim(w http.ResponseWriter, r *http.Request) {
-
-	var v Victim
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-
-	if err := dec.Decode(&v); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
-		return
-	}
-
-	a.victim_store[v.ID] = v
-
-}
-
-func (a *App) handleRoot(w http.ResponseWriter, r *http.Request) {
-	w.Write([]byte("Hello, World!"))
-}
-
-func (a *App) handleAddUser(w http.ResponseWriter, r *http.Request) {
-	var u User
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&u); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
-		return
-	}
-
-	fmt.Printf("Received user: %+v\n", u)
+	log.Printf("New emergency created: %+v\n", emergency)
 
 	a.storeLock.Lock()
-	a.user_store[u.ID] = u
+	a.emergency_store[eID] = emergency
 	a.storeLock.Unlock()
+
+	nearestResponder := a.getNearestResponder(emergency)
+	if nearestResponder != nil {
+		log.Printf("Nearest responder found: %s (%s)", nearestResponder.Name, nearestResponder.ID)
+		// Assign to nearest responder
+		a.AssignEmergency(eID, nearestResponder.ID)
+	} else {
+		log.Println("No responder found within radius")
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(u)
+	_ = json.NewEncoder(w).Encode(emergency)
+
+}
+
+func (a *App) AssignEmergency(emergencyID, responderID string) {
+	a.storeLock.Lock()
+	defer a.storeLock.Unlock()
+
+	a.assigned_emergencies[responderID] = emergencyID
+
+}
+
+func (a *App) checkAssignedEmergency(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	id := vars["id"]
+
+	log.Println("Checking assigned emergency for Responder ID:", id)
+
+	if id == "" {
+		http.Error(w, "id is required", http.StatusBadRequest)
+		return
+	}
+
+	a.storeLock.Lock()
+	defer a.storeLock.Unlock()
+
+	log.Println("Current assigned emergencies map:", a.emergency_store[a.assigned_emergencies[id]])
+
+	log.Println("ID:", id)
+
+	assigned := a.assigned_emergencies[id]
+	if assigned == "" {
+		http.Error(w, "no responder assigned", http.StatusNotFound)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"emergency": a.emergency_store[a.assigned_emergencies[id]]})
+}
+
+func (a *App) handleGetEmergency(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	id := vars["id"]
+
+	if id == "" {
+		http.Error(w, "id is required", http.StatusBadRequest)
+		return
+	}
+
+	emergency, exists := a.emergency_store[id]
+	if !exists {
+		http.Error(w, "emergency not found", http.StatusNotFound)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(emergency)
+}
+
+func (a *App) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	var req CreateUserRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	log.Println("Creating user with email:", req.Email)
+
+	if err := dec.Decode(&req); err != nil {
+		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	ctx := context.Background()
+
+	// Create user in Firebase Auth
+	params := (&auth.UserToCreate{}).
+		Email(req.Email).
+		Password(req.Password).
+		DisplayName(req.Name)
+
+	userRecord, err := a.FirebaseAuth.CreateUser(ctx, params)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("error creating user in Firebase: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Build custom claims from user details
+	customClaims := map[string]interface{}{
+		"dob":                   req.DOB,
+		"contact":               req.Contact,
+		"address":               req.Address,
+		"priorHealthConditions": req.PriorHealthConditions,
+		"role":                  "user",
+	}
+
+	// Set custom claims
+	err = a.FirebaseAuth.SetCustomUserClaims(ctx, userRecord.UID, customClaims)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("error setting custom claims: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Generate custom token with custom claims
+	token, err := a.FirebaseAuth.CustomTokenWithClaims(ctx, userRecord.UID, customClaims)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("error creating custom token: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Create user object for local storage
+	user := User{
+		ID:                    userRecord.UID,
+		Name:                  req.Name,
+		Email:                 req.Email,
+		Contact:               req.Contact,
+		Address:               req.Address,
+		DOB:                   req.DOB,
+		PriorHealthConditions: req.PriorHealthConditions,
+	}
+
+	// Store user in Firestore at users/[uid]
+	_, err = a.FirestoreClient.Collection("users").Doc(userRecord.UID).Set(ctx, user)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("error storing user in Firestore: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Prepare response
+	response := CreateUserResponse{
+		User:  user,
+		Token: token,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(response)
+}
+
+func (a *App) handleCreateResponder(w http.ResponseWriter, r *http.Request) {
+
+	fmt.Println("Creating responder...")
+
+	var req CreateResponderRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(&req); err != nil {
+		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	ctx := context.Background()
+
+	// Create responder in Firebase Auth
+	params := (&auth.UserToCreate{}).
+		Email(req.Email).
+		Password(req.Password).
+		DisplayName(req.Name)
+
+	userRecord, err := a.FirebaseAuth.CreateUser(ctx, params)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("error creating responder in Firebase: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Build custom claims from responder details
+	customClaims := map[string]interface{}{
+		"name":        req.Name,
+		"phone":       req.Phone,
+		"type":        req.Type,
+		"radius":      req.Radius,
+		"coordinates": req.Coordinates,
+		"role":        "responder",
+		"isResponder": true,
+	}
+
+	// Set custom claims
+	err = a.FirebaseAuth.SetCustomUserClaims(ctx, userRecord.UID, customClaims)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("error setting custom claims: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Generate custom token with custom claims
+	token, err := a.FirebaseAuth.CustomTokenWithClaims(ctx, userRecord.UID, customClaims)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("error creating custom token: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Create responder object
+	responder := Responder{
+		ID:          userRecord.UID,
+		Name:        req.Name,
+		Email:       req.Email,
+		Phone:       req.Phone,
+		Type:        req.Type,
+		Radius:      req.Radius,
+		Coordinates: req.Coordinates,
+	}
+
+	// Store responder in Firestore at responders/{uid}
+	_, err = a.FirestoreClient.Collection("responders").Doc(userRecord.UID).Set(ctx, responder)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("error storing responder in Firestore: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Store responder in in-memory map
+	a.storeLock.Lock()
+	a.responder_store[userRecord.UID] = responder
+	a.storeLock.Unlock()
+
+	// Prepare response
+	response := CreateResponderResponse{
+		Responder: responder,
+		Token:     token,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(response)
+}
+
+func (a *App) handleListResponders(w http.ResponseWriter, r *http.Request) {
+	ctx := context.Background()
+
+	// Fetch responders from Firestore
+	iter := a.FirestoreClient.Collection("responders").Documents(ctx)
+	responders := make([]Responder, 0)
+
+	for {
+		doc, err := iter.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			log.Printf("Error iterating documents: %v", err)
+			http.Error(w, fmt.Sprintf("error fetching responders: %v", err), http.StatusInternalServerError)
+			return
+		}
+
+		var responder Responder
+		if err := doc.DataTo(&responder); err != nil {
+			log.Printf("Error converting document to responder: %v", err)
+			continue
+		}
+		responders = append(responders, responder)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(responders)
+}
+
+func (a *App) handleGetResponder(w http.ResponseWriter, r *http.Request) {
+	ctx := context.Background()
+	vars := mux.Vars(r)
+	uid := vars["uid"]
+
+	log.Println("Fetching responder with UID:", uid)
+
+	if uid == "" {
+		http.Error(w, "uid is required", http.StatusBadRequest)
+		return
+	}
+
+	// Fetch responder from Firestore
+	doc, err := a.FirestoreClient.Collection("responders").Doc(uid).Get(ctx)
+	if err != nil {
+		log.Printf("Error fetching responder: %v", err)
+		http.Error(w, fmt.Sprintf("responder not found: %v", err), http.StatusNotFound)
+		return
+	}
+
+	var responder Responder
+	if err := doc.DataTo(&responder); err != nil {
+		http.Error(w, fmt.Sprintf("error converting document: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(responder)
+}
+
+func (a *App) handleRoot(w http.ResponseWriter, r *http.Request) {
+	w.Write([]byte("Welcome to the Emergency Response System API"))
 }
 
 func (a *App) handleListUsers(w http.ResponseWriter, r *http.Request) {
-	a.storeLock.Lock()
-	users := make([]User, 0, len(a.user_store))
-	for _, u := range a.user_store {
-		users = append(users, u)
+	ctx := context.Background()
+
+	// Fetch users from Firestore
+	iter := a.FirestoreClient.Collection("users").Documents(ctx)
+	users := make([]User, 0)
+
+	for {
+		doc, err := iter.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			log.Printf("Error iterating documents: %v", err)
+			http.Error(w, fmt.Sprintf("error fetching users: %v", err), http.StatusInternalServerError)
+			return
+		}
+
+		var user User
+		if err := doc.DataTo(&user); err != nil {
+			log.Printf("Error converting document to user: %v", err)
+			continue
+		}
+		users = append(users, user)
 	}
-	a.storeLock.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(users)
 }
 
+func (a *App) handleGetUser(w http.ResponseWriter, r *http.Request) {
+	ctx := context.Background()
+	vars := mux.Vars(r)
+	uid := vars["uid"]
+
+	if uid == "" {
+		http.Error(w, "uid is required", http.StatusBadRequest)
+		return
+	}
+
+	// Fetch user from Firestore
+	doc, err := a.FirestoreClient.Collection("users").Doc(uid).Get(ctx)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("user not found: %v", err), http.StatusNotFound)
+		return
+	}
+
+	var user User
+	if err := doc.DataTo(&user); err != nil {
+		http.Error(w, fmt.Sprintf("error converting document: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(user)
+}
+
 func main() {
 	app := NewApp()
-	addr := ":8080"
+
+	// Ensure Firestore client is closed on exit
+	defer app.FirestoreClient.Close()
+
+	// Configure CORS
+	c := cors.New(cors.Options{
+		AllowedOrigins:   []string{"*"}, // Allow all origins
+		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedHeaders:   []string{"*"},
+		AllowCredentials: true,
+	})
+
+	// Wrap router with CORS middleware
+	handler := c.Handler(app.Router)
+
+	addr := ":42069"
 	log.Printf("starting server on %s", addr)
-	if err := http.ListenAndServe(addr, app.Router); err != nil {
+	if err := http.ListenAndServe(addr, handler); err != nil {
 		log.Fatalf("server failed: %v", err)
 	}
+}
+
+func DistanceBetween(c1, c2 Coordinates) float64 {
+	const earthRadius = 6371.0 // Earth's radius in kilometers
+
+	// Convert latitude and longitude from degrees to radians
+	lat1 := c1.Latitude * math.Pi / 180
+	lat2 := c2.Latitude * math.Pi / 180
+	deltaLat := (c2.Latitude - c1.Latitude) * math.Pi / 180
+	deltaLon := (c2.Longitude - c1.Longitude) * math.Pi / 180
+
+	// Haversine formula
+	a := math.Sin(deltaLat/2)*math.Sin(deltaLat/2) +
+		math.Cos(lat1)*math.Cos(lat2)*
+			math.Sin(deltaLon/2)*math.Sin(deltaLon/2)
+
+	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
+
+	return earthRadius * c
 }
