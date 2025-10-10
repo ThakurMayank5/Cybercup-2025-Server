@@ -48,6 +48,7 @@ type Responder struct {
 	Phone       string        `json:"phone"`
 	Radius      float64       `json:"radius"`
 	Coordinates Coordinates   `json:"coordinates"`
+	HelperIndex int           `json:"helperIndex"`
 }
 
 type Coordinates struct {
@@ -216,6 +217,61 @@ func (a *App) routes() {
 	a.Router.HandleFunc("/update-emergency-responder-location", a.updateEmergencyResponderLocation).Methods(http.MethodPost)
 	a.Router.HandleFunc("/update-emergency-victim-location", a.updateEmergencyVictimLocation).Methods(http.MethodPost)
 	a.Router.HandleFunc("/cancel-emergency/{id}", a.cancelEmergency).Methods(http.MethodDelete)
+	a.Router.HandleFunc("/resolve-emergency/{id}", a.resolveEmergency).Methods(http.MethodDelete)
+}
+
+func (a *App) resolveEmergency(w http.ResponseWriter, r *http.Request) {
+
+	vars := mux.Vars(r)
+	emergencyID := vars["id"]
+
+	if emergencyID == "" {
+		http.Error(w, "emergency ID is required", http.StatusBadRequest)
+		return
+	}
+
+	a.storeLock.Lock()
+
+	responderID := a.emergency_store[emergencyID].ResponderID
+
+	responder := a.responder_store[responderID]
+	responder.HelperIndex += 1
+	a.responder_store[responderID] = responder
+
+	a.storeLock.Unlock()
+
+	if responderID == "" {
+		http.Error(w, "responder ID not found for this emergency", http.StatusNotFound)
+		return
+	}
+
+	ctx := context.Background()
+	_ = ctx
+
+	_, err := a.FirestoreClient.Collection("responders").Doc(responderID).Update(ctx, []firestore.Update{
+		{
+			Path:  "helperIndex",
+			Value: firestore.Increment(1),
+		},
+	})
+
+	if err != nil {
+		log.Printf("Error updating responder in Firestore: %v", err)
+		http.Error(w, fmt.Sprintf("error updating responder in Firestore: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	a.storeLock.Lock()
+	defer a.storeLock.Unlock()
+
+	delete(a.emergency_store, emergencyID)
+
+	for responderID, assignedEmergencyID := range a.assigned_emergencies {
+		if assignedEmergencyID == emergencyID {
+			delete(a.assigned_emergencies, responderID)
+			break
+		}
+	}
 }
 
 func (a *App) cancelEmergency(w http.ResponseWriter, r *http.Request) {
@@ -574,6 +630,7 @@ func (a *App) handleCreateResponder(w http.ResponseWriter, r *http.Request) {
 		Type:        req.Type,
 		Radius:      req.Radius,
 		Coordinates: req.Coordinates,
+		HelperIndex: 0,
 	}
 
 	// Store responder in Firestore at responders/{uid}
